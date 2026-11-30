@@ -1,0 +1,371 @@
+{
+  "version": 1,
+  "constants": {
+    "wsPath": "/ws/v1/connect",
+    "healthzPath": "/healthz",
+    "defaultListen": "127.0.0.1:18765",
+    "defaultHeartbeatSeconds": 25,
+    "controlTimeoutSeconds": 5,
+    "maxControlBytes": 8192,
+    "maxCiphertextBytes": 65535,
+    "sessionPrefixBytes": 4,
+    "maxHostBinaryBytes": 65539,
+    "maxPeersPerHost": 32,
+    "maxWatchersPerHost": 32,
+    "outboundQueueCapacity": 64
+  },
+  "healthz": {
+    "status": "ok",
+    "version": 1
+  },
+  "clientInitFrames": [
+    {
+      "name": "probe",
+      "frame": {
+        "type": "relay.probe",
+        "version": 1,
+        "token": "demo-relay-token"
+      }
+    },
+    {
+      "name": "host-default-capabilities",
+      "frame": {
+        "type": "relay.host",
+        "version": 1,
+        "token": "demo-relay-token",
+        "hostId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "capabilities": ["status"]
+      }
+    },
+    {
+      "name": "host-requesting-apns",
+      "frame": {
+        "type": "relay.host",
+        "version": 1,
+        "token": "demo-relay-token",
+        "hostId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "capabilities": ["status", "apns"]
+      }
+    },
+    {
+      "name": "peer",
+      "frame": {
+        "type": "relay.peer",
+        "version": 1,
+        "token": "demo-relay-token",
+        "hostId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      }
+    },
+    {
+      "name": "watch",
+      "frame": {
+        "type": "relay.watch",
+        "version": 1,
+        "token": "demo-relay-token",
+        "hostId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      }
+    }
+  ],
+  "forwardCompatibleFrames": [
+    {
+      "name": "probe-with-unknown-field",
+      "raw": {
+        "type": "relay.probe",
+        "version": 1,
+        "token": "demo-relay-token",
+        "futureField": "ignored"
+      }
+    },
+    {
+      "name": "host-without-capabilities",
+      "raw": {
+        "type": "relay.host",
+        "version": 1,
+        "token": "demo-relay-token",
+        "hostId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      }
+    }
+  ],
+  "hostControlFrames": [
+    {
+      "name": "ping",
+      "frame": {
+        "type": "relay.ping"
+      }
+    },
+    {
+      "name": "close-session",
+      "frame": {
+        "type": "relay.close",
+        "session": 1
+      }
+    },
+    {
+      "name": "host-state-sleeping",
+      "frame": {
+        "type": "relay.hostState",
+        "state": "sleeping"
+      }
+    },
+    {
+      "name": "host-state-exited",
+      "frame": {
+        "type": "relay.hostState",
+        "state": "exited"
+      }
+    },
+    {
+      "name": "host-state-restarting",
+      "frame": {
+        "type": "relay.hostState",
+        "state": "restarting"
+      }
+    },
+    {
+      "name": "apns-push-request",
+      "frame": {
+        "type": "relay.push",
+        "requestId": "req-apns-001",
+        "publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "proof": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        "target": {
+          "deviceId": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+          "environment": "sandbox"
+        },
+        "notification": {
+          "kind": "wake"
+        }
+      }
+    }
+  ],
+  "serverFrames": [
+    {
+      "name": "probe-ok",
+      "frame": {
+        "type": "relay.probeResult",
+        "version": 1,
+        "status": "ok"
+      }
+    },
+    {
+      "name": "probe-token-rejected",
+      "frame": {
+        "type": "relay.probeResult",
+        "version": 1,
+        "status": "token-rejected"
+      }
+    },
+    {
+      "name": "probe-incompatible",
+      "frame": {
+        "type": "relay.probeResult",
+        "version": 1,
+        "status": "incompatible"
+      }
+    },
+    {
+      "name": "host-ok-m1",
+      "frame": {
+        "type": "relay.result",
+        "version": 1,
+        "status": "ok",
+        "heartbeatSeconds": 25,
+        "capabilities": ["status"],
+        "extensions": {}
+      }
+    },
+    {
+      "name": "host-ok-apns-disabled-descriptor",
+      "frame": {
+        "type": "relay.result",
+        "version": 1,
+        "status": "ok",
+        "heartbeatSeconds": 25,
+        "capabilities": ["status"],
+        "extensions": {
+          "apns": {
+            "enabled": false
+          }
+        }
+      }
+    },
+    {
+      "name": "host-ok-apns-future-enabled",
+      "frame": {
+        "type": "relay.result",
+        "version": 1,
+        "status": "ok",
+        "heartbeatSeconds": 25,
+        "capabilities": ["status", "apns"],
+        "extensions": {
+          "apns": {
+            "enabled": true,
+            "challenge": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+            "environments": ["sandbox", "production"]
+          }
+        }
+      }
+    },
+    {
+      "name": "peer-ok",
+      "frame": {
+        "type": "relay.result",
+        "version": 1,
+        "status": "ok"
+      }
+    },
+    {
+      "name": "result-offline",
+      "frame": {
+        "type": "relay.result",
+        "version": 1,
+        "status": "offline"
+      }
+    },
+    {
+      "name": "result-busy",
+      "frame": {
+        "type": "relay.result",
+        "version": 1,
+        "status": "busy"
+      }
+    },
+    {
+      "name": "result-token-rejected",
+      "frame": {
+        "type": "relay.result",
+        "version": 1,
+        "status": "token-rejected"
+      }
+    },
+    {
+      "name": "result-incompatible",
+      "frame": {
+        "type": "relay.result",
+        "version": 1,
+        "status": "incompatible"
+      }
+    },
+    {
+      "name": "result-invalid-request",
+      "frame": {
+        "type": "relay.result",
+        "version": 1,
+        "status": "invalid-request"
+      }
+    },
+    {
+      "name": "open-session",
+      "frame": {
+        "type": "relay.open",
+        "session": 1
+      }
+    },
+    {
+      "name": "close-session",
+      "frame": {
+        "type": "relay.close",
+        "session": 1
+      }
+    },
+    {
+      "name": "pong",
+      "frame": {
+        "type": "relay.pong"
+      }
+    },
+    {
+      "name": "status-online",
+      "frame": {
+        "type": "relay.status",
+        "hostId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "state": "online",
+        "lastOnlineAt": 1796023000000
+      }
+    },
+    {
+      "name": "status-offline-never-seen",
+      "frame": {
+        "type": "relay.status",
+        "hostId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "state": "offline",
+        "lastOnlineAt": null
+      }
+    },
+    {
+      "name": "status-sleeping",
+      "frame": {
+        "type": "relay.status",
+        "hostId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "state": "sleeping",
+        "lastOnlineAt": 1796023000100
+      }
+    },
+    {
+      "name": "status-exited",
+      "frame": {
+        "type": "relay.status",
+        "hostId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "state": "exited",
+        "lastOnlineAt": 1796023000200
+      }
+    },
+    {
+      "name": "status-restarting",
+      "frame": {
+        "type": "relay.status",
+        "hostId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "state": "restarting",
+        "lastOnlineAt": 1796023000300
+      }
+    },
+    {
+      "name": "push-result-disabled",
+      "frame": {
+        "type": "relay.pushResult",
+        "requestId": "req-apns-001",
+        "status": "disabled",
+        "message": "APNs push extension is disabled on this relay"
+      }
+    },
+    {
+      "name": "push-result-accepted",
+      "frame": {
+        "type": "relay.pushResult",
+        "requestId": "req-apns-002",
+        "status": "accepted"
+      }
+    },
+    {
+      "name": "push-result-rejected",
+      "frame": {
+        "type": "relay.pushResult",
+        "requestId": "req-apns-003",
+        "status": "rejected",
+        "message": "host not allowlisted"
+      }
+    },
+    {
+      "name": "push-invalid",
+      "frame": {
+        "type": "relay.pushInvalid",
+        "deviceToken": "deadbeef",
+        "reason": "Unregistered"
+      }
+    }
+  ],
+  "binaryFrames": [
+    {
+      "name": "session-1",
+      "session": 1,
+      "ciphertextHex": "deadbeef",
+      "hostFrameHex": "00000001deadbeef"
+    },
+    {
+      "name": "session-big-endian",
+      "session": 16909060,
+      "ciphertextHex": "aabbccdd",
+      "hostFrameHex": "01020304aabbccdd"
+    }
+  ]
+}

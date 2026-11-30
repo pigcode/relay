@@ -1,0 +1,38 @@
+[Unit]
+Description=Pigcode Relay (Standalone Blind-Forwarding WebSocket Relay)
+Documentation=https://github.com/pigcode/relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pigcode-relay
+Group=pigcode-relay
+Environment=RUST_LOG=pigcode_relay=info,warn
+# Put PIGCODE_RELAY_TOKEN=<your-strong-random-token> in /etc/pigcode-relay/relay.env (chmod 0600).
+EnvironmentFile=-/etc/pigcode-relay/relay.env
+StateDirectory=pigcode-relay
+StateDirectoryMode=0750
+ExecStart=/usr/local/bin/pigcode-relay \
+  --listen 127.0.0.1:18765 \
+  --status-file /var/lib/pigcode-relay/status.json
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+LimitNOFILE=65536
+
+# Systemd sandboxing
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/pigcode-relay
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
