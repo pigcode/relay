@@ -1,0 +1,10 @@
+.DS_Store
+*.swp
+*.swo
+/target/
+*.env
+.env.*
+!.env.example
+*.p8
+*.pem
+*.key
