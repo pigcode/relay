@@ -616,6 +616,14 @@ async fn run_writer_task(
             biased;
             reason = wait_cancel(&mut cancel_rx) => {
                 let (code, text) = reason.unwrap_or((CLOSE_NORMAL, "closed"));
+                // When closing normally (e.g., host-initiated `relay.close` immediately after
+                // forwarding a terminal encrypted frame like `device.revoked` or `device.rejected`),
+                // flush already-queued outbound frames within a short bounded timeout before
+                // emitting the WebSocket Close frame. Slow-consumer (`1008`) and timeout (`1001`)
+                // kicks continue to terminate immediately without draining.
+                if code == CLOSE_NORMAL {
+                    drain_pending_before_close(&mut ws_sink, &mut rx).await;
+                }
                 best_effort_sink_close(&mut ws_sink, code, text).await;
                 return;
             }
@@ -654,6 +662,32 @@ async fn run_writer_task(
 async fn join_writer(handle: JoinHandle<()>) {
     if let Err(err) = handle.await {
         tracing::warn!(error = %err, "websocket writer task exited abnormally");
+    }
+}
+
+async fn drain_pending_before_close(
+    ws_sink: &mut SplitSink<WebSocket, Message>,
+    rx: &mut mpsc::Receiver<OutboundMessage>,
+) {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while let Ok(outbound) = rx.try_recv() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let ws_msg = match outbound {
+            OutboundMessage::Text(text) => Message::Text(text.into()),
+            OutboundMessage::Binary(bytes) => Message::Binary(bytes),
+            OutboundMessage::Ping(bytes) => Message::Ping(bytes),
+        };
+        if tokio::time::timeout(remaining, ws_sink.send(ws_msg))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_none()
+        {
+            break;
+        }
     }
 }
 

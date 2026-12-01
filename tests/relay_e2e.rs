@@ -1337,3 +1337,48 @@ async fn stalled_peer_protocol_violation_exits_promptly_without_writer_hang() {
     drop(peer);
     relay.shutdown().await;
 }
+
+#[tokio::test]
+async fn host_final_binary_frame_is_flushed_before_relay_close() {
+    let relay = TestRelay::start(RelayConfig::for_testing(Some(TEST_TOKEN))).await;
+    let hid = host_id('f');
+    let mut host = register_host(&relay, &hid, vec!["status"]).await;
+
+    // Repeat across multiple rapid sessions to catch any `biased; wait_cancel` race where
+    // a host sends a terminal encrypted frame (such as `device.revoked` or `device.rejected`)
+    // immediately followed by `relay.close`.
+    for attempt in 0u8..10 {
+        let mut peer = relay.connect().await;
+        send_json(
+            &mut peer,
+            &json!({"type": "relay.peer", "version": 1, "token": TEST_TOKEN, "hostId": hid}),
+        )
+        .await;
+        let session = match recv_server_frame(&mut host).await {
+            ServerFrame::Open { session } => session,
+            other => panic!("expected relay.open on attempt {attempt}, got {other:?}"),
+        };
+        assert_eq!(recv_server_frame(&mut peer).await, ServerFrame::peer_ok());
+
+        let final_payload = vec![0xde, 0xad, 0xbe, 0xef, attempt];
+        let framed = encode_host_binary_frame(session, &final_payload).expect("encode frame");
+        host.send(Message::Binary(framed))
+            .await
+            .expect("send terminal binary frame");
+        send_json(
+            &mut host,
+            &json!({"type": "relay.close", "session": session}),
+        )
+        .await;
+
+        let bytes = recv_binary(&mut peer).await;
+        assert_eq!(
+            bytes.as_slice(),
+            final_payload.as_slice(),
+            "attempt {attempt}: peer received wrong terminal payload"
+        );
+        assert_ws_closed(&mut peer).await;
+    }
+
+    relay.shutdown().await;
+}
