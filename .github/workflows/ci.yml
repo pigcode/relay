@@ -19,6 +19,15 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
+  cargo-deny:
+    name: License, advisory & source policy (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
