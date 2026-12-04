@@ -15,6 +15,7 @@ use axum_server::tls_rustls::RustlsConfig;
 use thiserror::Error;
 use tokio::net::TcpListener;
 
+use crate::apns::{ApnsError, ApnsProvider, DisabledApnsProvider, LiveApnsProvider};
 use crate::config::RelayConfig;
 use crate::router::build_router;
 use crate::state::RelayState;
@@ -25,6 +26,8 @@ use crate::status_store::StatusStoreError;
 pub enum RelayServerError {
     #[error(transparent)]
     StatusStore(#[from] StatusStoreError),
+    #[error(transparent)]
+    Apns(#[from] ApnsError),
     #[error("server I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -77,7 +80,19 @@ where
 
     let listen_addr = config.listen_addr;
     let tls_paths = config.tls.clone();
-    let state = RelayState::new(config)?;
+    let apns: Arc<dyn ApnsProvider> = match &config.apns {
+        Some(apns_cfg) => {
+            let live = LiveApnsProvider::from_config(apns_cfg)?;
+            tracing::info!(
+                environments = ?apns_cfg.environments,
+                bundle_id = %apns_cfg.bundle_id,
+                "APNs offline push delivery enabled"
+            );
+            Arc::new(live)
+        }
+        None => Arc::new(DisabledApnsProvider),
+    };
+    let state = RelayState::with_apns(config, apns)?;
 
     if let Some(tls) = tls_paths {
         let tls_config = RustlsConfig::from_pem_file(&tls.cert_path, &tls.key_path).await?;

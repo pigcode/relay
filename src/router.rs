@@ -11,16 +11,16 @@ use bytes::Bytes;
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::protocol::{
-    CAPABILITY_APNS, CAPABILITY_STATUS, ClientInitFrame, ControlFrameError, HealthzResponse,
-    HostControlFrame, MAX_CONTROL_BYTES, PROTOCOL_VERSION, ParsedHostTextFrame, ProbeStatus,
-    RelayExtensions, RelayResultStatus, SESSION_PREFIX_BYTES, ServerFrame, WS_TRANSPORT_MAX_BYTES,
-    decode_host_binary_frame, encode_host_binary_frame, is_valid_host_id, parse_client_init_frame,
-    parse_host_control_frame, validate_peer_ciphertext,
+    ApnsPushStatus, CAPABILITY_APNS, CAPABILITY_STATUS, ClientInitFrame, ControlFrameError,
+    HealthzResponse, HostControlFrame, MAX_CONTROL_BYTES, PROTOCOL_VERSION, ParsedHostTextFrame,
+    ProbeStatus, RelayExtensions, RelayResultStatus, SESSION_PREFIX_BYTES, ServerFrame,
+    WS_TRANSPORT_MAX_BYTES, decode_host_binary_frame, encode_host_binary_frame, is_valid_host_id,
+    parse_client_init_frame, parse_host_control_frame, validate_peer_ciphertext,
 };
 use crate::state::{
     AttachedPeer, AttachedWatcher, CloseSignal, ForwardToPeerOutcome, HostRegistration,
@@ -32,6 +32,7 @@ const CLOSE_GOING_AWAY: u16 = 1001;
 const CLOSE_PROTOCOL_ERROR: u16 = 1002;
 const CLOSE_POLICY_VIOLATION: u16 = 1008;
 const CLOSE_MESSAGE_TOO_BIG: u16 = 1009;
+const MAX_CONCURRENT_PUSHES_PER_HOST: usize = 16;
 
 /// Builds the Axum HTTP + WebSocket router for `pigcode-relay`.
 pub fn build_router(state: Arc<RelayState>) -> Router {
@@ -251,6 +252,7 @@ async fn handle_host_connection(
 
     let heartbeat_interval = state.config.heartbeat_interval;
     let heartbeat_timeout = state.config.heartbeat_timeout;
+    let push_concurrency = Arc::new(Semaphore::new(MAX_CONCURRENT_PUSHES_PER_HOST));
     let now = Instant::now();
     let mut last_activity = now;
     let mut heartbeat_tick = tokio::time::interval_at(now + heartbeat_interval, heartbeat_interval);
@@ -354,13 +356,49 @@ async fn handle_host_connection(
                                 }
                             }
                             Ok(ParsedHostTextFrame::Known(HostControlFrame::Push(push_req))) => {
-                                let response = state
-                                    .apns
-                                    .handle_push(&registration.host_id, push_req)
-                                    .await;
-                                let json = encode_frame(&response);
-                                if !send_host_control(&host_tx, json, heartbeat_timeout).await {
-                                    break;
+                                match Arc::clone(&push_concurrency).try_acquire_owned() {
+                                    Ok(permit) => {
+                                        let push_state = Arc::clone(&state);
+                                        let push_host_id = registration.host_id.clone();
+                                        let push_tx = host_tx.clone();
+                                        drop(tokio::spawn(async move {
+                                            let _permit = permit;
+                                            let responses = push_state
+                                                .apns
+                                                .handle_push(&push_host_id, push_req)
+                                                .await;
+                                            for response in responses {
+                                                let json = encode_frame(&response);
+                                                if !send_host_control(
+                                                    &push_tx,
+                                                    json,
+                                                    heartbeat_timeout,
+                                                )
+                                                .await
+                                                {
+                                                    break;
+                                                }
+                                            }
+                                        }));
+                                    }
+                                    Err(_) => {
+                                        let rejected = encode_frame(&ServerFrame::PushResult {
+                                            request_id: push_req.request_id,
+                                            status: ApnsPushStatus::Rejected,
+                                            message: Some(
+                                                "too many concurrent push requests".to_owned(),
+                                            ),
+                                        });
+                                        if !send_host_control(
+                                            &host_tx,
+                                            rejected,
+                                            heartbeat_timeout,
+                                        )
+                                        .await
+                                        {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                             Ok(ParsedHostTextFrame::UnknownExtension(frame_type)) => {

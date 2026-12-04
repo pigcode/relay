@@ -2,7 +2,7 @@
 name = "pigcode-relay"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.87"
 license = "MIT"
 description = "Standalone MIT blind-forwarding WebSocket relay server for Pigcode"
 repository = "https://github.com/pigcode/relay"
@@ -18,10 +18,13 @@ path = "src/main.rs"
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws", "tracing"] }
 axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
+base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 hex = "0.4"
+p256 = { version = "0.14", default-features = false, features = ["alloc", "ecdsa", "pkcs8", "pem"] }
+reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls-webpki-roots-no-provider", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
