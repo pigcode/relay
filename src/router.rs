@@ -8,8 +8,7 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use bytes::Bytes;
-use futures_util::stream::SplitSink;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -644,55 +643,72 @@ async fn handle_watch_connection(mut socket: WebSocket, state: Arc<RelayState>, 
 }
 
 async fn run_writer_task(
-    mut ws_sink: SplitSink<WebSocket, Message>,
+    mut ws_sink: impl Sink<Message> + Unpin,
     mut rx: mpsc::Receiver<OutboundMessage>,
     mut cancel_rx: watch::Receiver<CloseSignal>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    loop {
+    const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+    let (reason, deadline) = loop {
         let next = tokio::select! {
             biased;
-            reason = wait_cancel(&mut cancel_rx) => {
-                let (code, text) = reason.unwrap_or((CLOSE_NORMAL, "closed"));
-                // When closing normally (e.g., host-initiated `relay.close` immediately after
-                // forwarding a terminal encrypted frame like `device.revoked` or `device.rejected`),
-                // flush already-queued outbound frames within a short bounded timeout before
-                // emitting the WebSocket Close frame. Slow-consumer (`1008`) and timeout (`1001`)
-                // kicks continue to terminate immediately without draining.
-                if code == CLOSE_NORMAL {
-                    drain_pending_before_close(&mut ws_sink, &mut rx).await;
-                }
-                best_effort_sink_close(&mut ws_sink, code, text).await;
-                return;
-            }
+            reason = wait_cancel(&mut cancel_rx) => break (reason, Instant::now() + DRAIN_TIMEOUT),
             _ = wait_shutdown(&mut shutdown_rx) => {
                 best_effort_sink_close(&mut ws_sink, CLOSE_GOING_AWAY, "relay shutting down").await;
                 return;
             }
             item = rx.recv() => item,
         };
-
         let Some(outbound) = next else {
             return;
         };
 
-        let ws_msg = match outbound {
-            OutboundMessage::Text(text) => Message::Text(text.into()),
-            OutboundMessage::Binary(bytes) => Message::Binary(bytes),
-            OutboundMessage::Ping(bytes) => Message::Ping(bytes),
-        };
-
-        // Race `ws_sink.send` against cancellation so a slow consumer with a full
-        // OS TCP send buffer is terminated immediately without hanging.
-        let send_res = tokio::select! {
+        // A normal relay.close can arrive after dequeue, even partway through flushing.
+        // Keep polling the same send future: dropping loses a frame, retrying can duplicate it.
+        let send = ws_sink.send(outbound.into());
+        tokio::pin!(send);
+        tokio::select! {
             biased;
-            _ = wait_cancel(&mut cancel_rx) => return,
+            reason = wait_cancel(&mut cancel_rx) => {
+                if !matches!(reason, Some((CLOSE_NORMAL, _))) {
+                    return;
+                }
+                let deadline = Instant::now() + DRAIN_TIMEOUT;
+                if !matches!(tokio::time::timeout_at(deadline, send).await, Ok(Ok(()))) {
+                    return;
+                }
+                break (reason, deadline);
+            }
             _ = wait_shutdown(&mut shutdown_rx) => return,
-            res = ws_sink.send(ws_msg) => res,
-        };
+            res = send.as_mut() => if res.is_err() { return; },
+        }
+    };
 
-        if send_res.is_err() {
-            return;
+    let (code, text) = reason.unwrap_or((CLOSE_NORMAL, "closed"));
+    if code == CLOSE_NORMAL {
+        // Share a single deadline with the in-flight frame. Never drain a slow-consumer kick.
+        rx.close();
+        while let Ok(outbound) = rx.try_recv() {
+            if Instant::now() >= deadline
+                || !matches!(
+                    tokio::time::timeout_at(deadline, ws_sink.send(outbound.into())).await,
+                    Ok(Ok(()))
+                )
+            {
+                break;
+            }
+        }
+    }
+    best_effort_sink_close(&mut ws_sink, code, text).await;
+}
+
+impl From<OutboundMessage> for Message {
+    fn from(outbound: OutboundMessage) -> Self {
+        match outbound {
+            OutboundMessage::Text(text) => Self::Text(text.into()),
+            OutboundMessage::Binary(bytes) => Self::Binary(bytes),
+            OutboundMessage::Ping(bytes) => Self::Ping(bytes),
         }
     }
 }
@@ -703,34 +719,8 @@ async fn join_writer(handle: JoinHandle<()>) {
     }
 }
 
-async fn drain_pending_before_close(
-    ws_sink: &mut SplitSink<WebSocket, Message>,
-    rx: &mut mpsc::Receiver<OutboundMessage>,
-) {
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while let Ok(outbound) = rx.try_recv() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let ws_msg = match outbound {
-            OutboundMessage::Text(text) => Message::Text(text.into()),
-            OutboundMessage::Binary(bytes) => Message::Binary(bytes),
-            OutboundMessage::Ping(bytes) => Message::Ping(bytes),
-        };
-        if tokio::time::timeout(remaining, ws_sink.send(ws_msg))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .is_none()
-        {
-            break;
-        }
-    }
-}
-
 async fn best_effort_sink_close(
-    ws_sink: &mut SplitSink<WebSocket, Message>,
+    ws_sink: &mut (impl Sink<Message> + Unpin),
     code: u16,
     reason: &'static str,
 ) {
@@ -803,5 +793,67 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
         if *rx.borrow() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn normal_close_finishes_the_in_flight_frame_before_draining_the_queue() {
+        let (tx, rx) = mpsc::channel(2);
+        let (cancel_tx, cancel_rx) = watch::channel(None);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (output, mut received) = mpsc::unbounded_channel();
+        let sink = futures_util::sink::unfold(output, |output, message| async move {
+            // The frame has been dequeued, but the socket isn't writable yet.
+            tokio::task::yield_now().await;
+            output.send(message).unwrap();
+            Ok::<_, ()>(output)
+        });
+        for byte in [1, 2] {
+            tx.try_send(OutboundMessage::Binary(Bytes::from(vec![byte])))
+                .unwrap();
+        }
+        let writer = run_writer_task(Box::pin(sink), rx, cancel_rx, shutdown_rx);
+        tokio::pin!(writer);
+        assert!(futures_util::poll!(&mut writer).is_pending());
+        assert_eq!(tx.capacity(), 1);
+        cancel_tx.send_replace(Some((CLOSE_NORMAL, "closed by host")));
+        tokio::time::timeout(Duration::from_secs(1), writer)
+            .await
+            .expect("writer hung during normal close");
+        for byte in [1, 2] {
+            assert_eq!(
+                received.try_recv().expect("lost frame during close"),
+                Message::Binary(Bytes::from(vec![byte]))
+            );
+        }
+        assert!(matches!(
+            received.try_recv(),
+            Ok(Message::Close(Some(CloseFrame {
+                code: CLOSE_NORMAL,
+                ..
+            })))
+        ));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_slow_consumer_kick_does_not_wait_for_an_in_flight_frame() {
+        let (tx, rx) = mpsc::channel(1);
+        let (cancel, cancel_rx) = watch::channel(None);
+        let (_shutdown, shutdown_rx) = watch::channel(false);
+        let blocked = futures_util::sink::unfold((), |(), _: Message| {
+            std::future::pending::<Result<(), ()>>()
+        });
+        tx.try_send(OutboundMessage::Ping(Bytes::new())).unwrap();
+        let writer = run_writer_task(Box::pin(blocked), rx, cancel_rx, shutdown_rx);
+        tokio::pin!(writer);
+        assert!(futures_util::poll!(&mut writer).is_pending());
+        assert_eq!(tx.capacity(), 1);
+        cancel.send_replace(Some((CLOSE_POLICY_VIOLATION, "slow consumer")));
+        assert!(futures_util::poll!(&mut writer).is_ready());
     }
 }
