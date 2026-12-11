@@ -57,7 +57,9 @@ pub enum StatusStoreError {
 #[derive(Debug)]
 pub struct StatusStore {
     path: Option<PathBuf>,
-    write_lock: Mutex<()>,
+    /// Last request included in a successfully saved snapshot.
+    write_lock: Mutex<u64>,
+    requested: AtomicU64,
     temp_seq: AtomicU64,
 }
 
@@ -116,7 +118,8 @@ impl StatusStore {
 
         let store = Self {
             path,
-            write_lock: Mutex::new(()),
+            write_lock: Mutex::new(0),
+            requested: AtomicU64::new(0),
             temp_seq: AtomicU64::new(1),
         };
         Ok((store, recovered))
@@ -135,19 +138,48 @@ impl StatusStore {
     where
         F: FnOnce() -> BTreeMap<String, HostStatusRecord>,
     {
-        let Some(ref target_path) = self.path else {
+        let Some(target_path) = &self.path else {
             return Ok(());
         };
-
         let _guard = self.write_lock.lock().await;
-        let hosts = snapshot_fn();
+        self.write_snapshot(target_path, snapshot_fn()).await
+    }
+
+    /// All callers read the same live room map. The first waiter can persist changes
+    /// for everyone queued before its snapshot. A later arrival needs a fresh snapshot.
+    pub(crate) async fn persist_latest_with<F>(
+        &self,
+        snapshot_fn: F,
+    ) -> Result<(), StatusStoreError>
+    where
+        F: FnOnce() -> BTreeMap<String, HostStatusRecord>,
+    {
+        let Some(target_path) = &self.path else {
+            return Ok(());
+        };
+        let request = self.requested.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut saved = self.write_lock.lock().await;
+        if request <= *saved {
+            return Ok(());
+        }
+        let through = self.requested.load(Ordering::Relaxed);
+        self.write_snapshot(target_path, snapshot_fn()).await?;
+        *saved = through;
+        Ok(())
+    }
+
+    async fn write_snapshot(
+        &self,
+        target_path: &Path,
+        hosts: BTreeMap<String, HostStatusRecord>,
+    ) -> Result<(), StatusStoreError> {
         let snapshot = StatusFileSnapshot {
             version: PROTOCOL_VERSION,
             hosts,
         };
         let payload =
             serde_json::to_vec_pretty(&snapshot).map_err(|source| StatusStoreError::Parse {
-                path: target_path.clone(),
+                path: target_path.to_path_buf(),
                 source,
             })?;
 
@@ -165,16 +197,32 @@ impl StatusStore {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("relay-status.json");
-        let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
-        let temp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
-        let temp_path = parent.join(temp_name);
-
-        let write_result = async {
-            let mut file = tokio::fs::OpenOptions::new()
+        // A previous process can leave the same PID/sequence behind. Only clean
+        // up a file this call actually created, and bound retries on a busy path.
+        let mut collisions = 0;
+        let (mut file, temp_path) = loop {
+            let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
+            let temp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+            match tokio::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&temp_path)
-                .await?;
+                .await
+            {
+                Ok(file) => break (file, temp_path),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && collisions < 8 => {
+                    collisions += 1;
+                }
+                Err(source) => {
+                    return Err(StatusStoreError::Io {
+                        path: temp_path,
+                        source,
+                    });
+                }
+            }
+        };
+
+        let write_result = async {
             file.write_all(&payload).await?;
             file.sync_all().await?;
             drop(file);
@@ -192,7 +240,7 @@ impl StatusStore {
                 );
             }
             return Err(StatusStoreError::Io {
-                path: target_path.clone(),
+                path: target_path.to_path_buf(),
                 source,
             });
         }
@@ -204,6 +252,83 @@ impl StatusStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn queued_room_changes_share_a_snapshot_but_later_changes_are_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.json");
+        let (store, _) = StatusStore::load(Some(path.clone())).unwrap();
+        let writes = std::cell::Cell::new(0);
+        let current = std::cell::Cell::new(1);
+        let snapshot = || {
+            writes.set(writes.get() + 1);
+            BTreeMap::from([(
+                "a".repeat(64),
+                HostStatusRecord {
+                    state: HostState::Sleeping,
+                    last_online_at: Some(current.get()),
+                },
+            )])
+        };
+        let guard = store.write_lock.lock().await;
+        let first = store.persist_latest_with(snapshot);
+        let second = store.persist_latest_with(snapshot);
+        tokio::pin!(first, second);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        current.set(2);
+        assert!(futures_util::poll!(&mut second).is_pending());
+        drop(guard);
+        // Poll past snapshot capture without assuming how quickly the filesystem responds.
+        let first_poll = futures_util::poll!(&mut first);
+        assert_eq!(writes.get(), 1);
+        current.set(3);
+        let third = store.persist_latest_with(snapshot);
+        let finish_first = async {
+            match first_poll {
+                std::task::Poll::Ready(result) => result,
+                std::task::Poll::Pending => first.await,
+            }
+        };
+        tokio::try_join!(finish_first, second, third).unwrap();
+        assert_eq!(writes.get(), 2);
+        let (_, recovered) = StatusStore::load(Some(path)).unwrap();
+        assert_eq!(recovered[&"a".repeat(64)].last_online_at, Some(3));
+    }
+
+    #[tokio::test]
+    async fn failed_write_does_not_acknowledge_another_queued_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.json");
+        let (store, _) = StatusStore::load(Some(path.clone())).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let guard = store.write_lock.lock().await;
+        let first = store.persist_latest_with(BTreeMap::new);
+        let second = store.persist_latest_with(BTreeMap::new);
+        tokio::pin!(first, second);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        drop(guard);
+        assert!(first.await.is_err());
+        std::fs::remove_dir(&path).unwrap();
+        second.await.unwrap();
+        assert!(path.is_file());
+    }
+
+    #[tokio::test]
+    async fn temp_file_collision_preserves_the_existing_file_and_still_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.json");
+        let (store, _) = StatusStore::load(Some(path.clone())).unwrap();
+        let stale = dir
+            .path()
+            .join(format!(".status.json.{}.1.tmp", std::process::id()));
+        std::fs::write(&stale, b"previous writer").unwrap();
+        let result = store.persist_with(BTreeMap::new).await;
+        assert_eq!(std::fs::read(&stale).unwrap(), b"previous writer");
+        result.unwrap();
+        assert!(path.is_file());
+        assert!(StatusStore::load(Some(path)).unwrap().1.is_empty());
+    }
 
     #[tokio::test]
     async fn atomic_persist_and_restart_recovery_semantics() {

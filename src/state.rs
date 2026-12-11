@@ -581,7 +581,7 @@ impl RelayState {
     pub async fn persist_statuses(&self) {
         if let Err(err) = self
             .status_store
-            .persist_with(|| self.snapshot_statuses())
+            .persist_latest_with(|| self.snapshot_statuses())
             .await
         {
             tracing::error!(error = %err, "failed to persist relay status file");
