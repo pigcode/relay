@@ -671,7 +671,7 @@ async fn run_writer_task(
         tokio::select! {
             biased;
             reason = wait_cancel(&mut cancel_rx) => {
-                if !matches!(reason, Some((CLOSE_NORMAL, _))) {
+                if reason.0 != CLOSE_NORMAL {
                     return;
                 }
                 let deadline = Instant::now() + DRAIN_TIMEOUT;
@@ -685,7 +685,7 @@ async fn run_writer_task(
         }
     };
 
-    let (code, text) = reason.unwrap_or((CLOSE_NORMAL, "closed"));
+    let (code, text) = reason;
     if code == CLOSE_NORMAL {
         // Share a single deadline with the in-flight frame. Never drain a slow-consumer kick.
         rx.close();
@@ -773,16 +773,18 @@ async fn send_close(socket: &mut WebSocket, code: u16, reason: &'static str) {
     }
 }
 
-async fn wait_cancel(rx: &mut watch::Receiver<CloseSignal>) -> CloseSignal {
+async fn wait_cancel(rx: &mut watch::Receiver<CloseSignal>) -> (u16, &'static str) {
     if let Some(reason) = *rx.borrow() {
-        return Some(reason);
+        return reason;
     }
     while rx.changed().await.is_ok() {
         if let Some(reason) = *rx.borrow() {
-            return Some(reason);
+            return reason;
         }
     }
-    None
+    // The owner can disappear without sending a close reason. Drain identically
+    // whether the writer is idle or has just dequeued a frame.
+    (CLOSE_NORMAL, "closed")
 }
 
 async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
@@ -802,6 +804,11 @@ mod tests {
 
     #[tokio::test]
     async fn normal_close_finishes_the_in_flight_frame_before_draining_the_queue() {
+        assert_orderly_close(true).await;
+        assert_orderly_close(false).await;
+    }
+
+    async fn assert_orderly_close(explicit: bool) {
         let (tx, rx) = mpsc::channel(2);
         let (cancel_tx, cancel_rx) = watch::channel(None);
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -820,7 +827,11 @@ mod tests {
         tokio::pin!(writer);
         assert!(futures_util::poll!(&mut writer).is_pending());
         assert_eq!(tx.capacity(), 1);
-        cancel_tx.send_replace(Some((CLOSE_NORMAL, "closed by host")));
+        if explicit {
+            cancel_tx.send_replace(Some((CLOSE_NORMAL, "closed by host")));
+        } else {
+            drop(cancel_tx);
+        }
         tokio::time::timeout(Duration::from_secs(1), writer)
             .await
             .expect("writer hung during normal close");

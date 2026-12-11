@@ -223,8 +223,7 @@ impl StatusStore {
         };
 
         let write_result = async {
-            file.write_all(&payload).await?;
-            file.sync_all().await?;
+            write_and_sync(&mut file, &payload).await?;
             drop(file);
             tokio::fs::rename(&temp_path, target_path).await?;
             Ok::<(), std::io::Error>(())
@@ -249,9 +248,24 @@ impl StatusStore {
     }
 }
 
+async fn write_and_sync(file: &mut tokio::fs::File, payload: &[u8]) -> std::io::Result<()> {
+    file.write_all(payload).await?;
+    // Tokio may still have a buffered write in flight. Check its result before
+    // syncing and renaming the file, even when sync_all itself would succeed.
+    file.flush().await?;
+    file.sync_all().await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn asynchronous_write_failure_prevents_replacing_the_snapshot() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut read_only = tokio::fs::File::open(file.path()).await.unwrap();
+        assert!(write_and_sync(&mut read_only, b"state").await.is_err());
+    }
 
     #[tokio::test]
     async fn queued_room_changes_share_a_snapshot_but_later_changes_are_saved() {
