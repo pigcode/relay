@@ -661,7 +661,11 @@ async fn run_writer_task(
             item = rx.recv() => item,
         };
         let Some(outbound) = next else {
-            return;
+            // The last sender can drop between polling wait_cancel and recv.
+            // Recheck the reason and send Close instead of terminating the TCP
+            // stream immediately after an otherwise complete final frame.
+            let reason = cancel_rx.borrow().unwrap_or((CLOSE_NORMAL, "closed"));
+            break (reason, Instant::now() + DRAIN_TIMEOUT);
         };
 
         // A normal relay.close can arrive after dequeue, even partway through flushing.
@@ -841,6 +845,32 @@ mod tests {
                 Message::Binary(Bytes::from(vec![byte]))
             );
         }
+        assert!(matches!(
+            received.try_recv(),
+            Ok(Message::Close(Some(CloseFrame {
+                code: CLOSE_NORMAL,
+                ..
+            })))
+        ));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_outbound_sender_still_finishes_the_close_handshake() {
+        let (tx, rx) = mpsc::channel(1);
+        let (_cancel, cancel_rx) = watch::channel(None);
+        let (_shutdown, shutdown_rx) = watch::channel(false);
+        let (output, mut received) = mpsc::unbounded_channel();
+        let sink = futures_util::sink::unfold(output, |output, message| async move {
+            output.send(message).unwrap();
+            Ok::<_, ()>(output)
+        });
+        let payload = Bytes::from_static(b"last frame");
+        tx.try_send(OutboundMessage::Binary(payload.clone()))
+            .unwrap();
+        drop(tx);
+        run_writer_task(Box::pin(sink), rx, cancel_rx, shutdown_rx).await;
+        assert_eq!(received.try_recv().unwrap(), Message::Binary(payload));
         assert!(matches!(
             received.try_recv(),
             Ok(Message::Close(Some(CloseFrame {
