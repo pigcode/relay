@@ -144,6 +144,40 @@ struct CachedJwt {
     issued_at_secs: u64,
 }
 
+/// Accepted requests are ordered by time across hosts. Expiry only visits
+/// entries leaving the window; a busy relay never scans every active host
+/// while holding the shared limiter lock.
+#[derive(Default)]
+struct PushWindow {
+    counts: HashMap<Arc<str>, usize>,
+    accepted: VecDeque<(Instant, Arc<str>)>,
+}
+
+impl PushWindow {
+    fn admit(&mut self, host_id: &str, now: Instant) -> bool {
+        while let Some((then, host)) = self.accepted.front() {
+            if now.saturating_duration_since(*then) < APNS_RATE_LIMIT_WINDOW {
+                break;
+            }
+            if let Some(count) = self.counts.get_mut(host) {
+                *count -= 1;
+                if *count == 0 {
+                    self.counts.remove(host);
+                }
+            }
+            self.accepted.pop_front();
+        }
+        let host = match self.counts.get_key_value(host_id) {
+            Some((_, &count)) if count >= APNS_RATE_LIMIT_MAX_PUSHES => return false,
+            Some((key, _)) => Arc::clone(key),
+            None => Arc::from(host_id),
+        };
+        *self.counts.entry(Arc::clone(&host)).or_default() += 1;
+        self.accepted.push_back((now, host));
+        true
+    }
+}
+
 /// Production pure-Rust APNs HTTP/2 provider with ES256 JWT signing and per-host rate limiting.
 pub struct LiveApnsProvider {
     signing_key: SigningKey,
@@ -154,7 +188,7 @@ pub struct LiveApnsProvider {
     endpoint_override: Option<String>,
     http: reqwest::Client,
     jwt_cache: Mutex<Option<CachedJwt>>,
-    rate_limits: Mutex<HashMap<String, VecDeque<Instant>>>,
+    rate_limits: Mutex<PushWindow>,
     inflight: Arc<Semaphore>,
 }
 
@@ -165,7 +199,7 @@ impl fmt::Debug for LiveApnsProvider {
             .field("team_id", &self.team_id)
             .field("default_bundle_id", &self.default_bundle_id)
             .field("environments", &self.environments)
-            .field("endpoint_override", &self.endpoint_override)
+            .field("custom_endpoint", &self.endpoint_override.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -280,6 +314,7 @@ impl LiveApnsProvider {
             .map_err(|err| ApnsError::InvalidPrivateKey(err.to_string()))?;
 
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(APNS_HTTP_TIMEOUT)
             .build()
             .map_err(|err| ApnsError::HttpClient(err.to_string()))?;
@@ -295,7 +330,7 @@ impl LiveApnsProvider {
                 .filter(|u| !u.is_empty()),
             http,
             jwt_cache: Mutex::new(None),
-            rate_limits: Mutex::new(HashMap::new()),
+            rate_limits: Mutex::new(PushWindow::default()),
             inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_APNS_REQUESTS)),
         })
     }
@@ -447,34 +482,12 @@ impl LiveApnsProvider {
     }
 
     fn check_rate_limit(&self, host_id: &str) -> bool {
-        let now = Instant::now();
-        let mut map = self
+        let mut window = self
             .rate_limits
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if map.len() > 1024 {
-            map.retain(|_, timestamps| {
-                while timestamps
-                    .front()
-                    .is_some_and(|t| now.saturating_duration_since(*t) >= APNS_RATE_LIMIT_WINDOW)
-                {
-                    timestamps.pop_front();
-                }
-                !timestamps.is_empty()
-            });
-        }
-        let entries = map.entry(host_id.to_owned()).or_default();
-        while entries
-            .front()
-            .is_some_and(|t| now.saturating_duration_since(*t) >= APNS_RATE_LIMIT_WINDOW)
-        {
-            entries.pop_front();
-        }
-        if entries.len() >= APNS_RATE_LIMIT_MAX_PUSHES {
-            return false;
-        }
-        entries.push_back(now);
-        true
+        // Sample under the lock so records stay ordered across worker threads.
+        window.admit(host_id, Instant::now())
     }
 
     async fn deliver(&self, push: ValidatedPush) -> Vec<ServerFrame> {
@@ -528,6 +541,9 @@ impl LiveApnsProvider {
         let response = match req.send().await {
             Ok(resp) => resp,
             Err(err) => {
+                // The request URL ends in the device token. Strip it before
+                // formatting either the operational log or relay.pushResult.
+                let err = err.without_url();
                 tracing::warn!(
                     host_id = %push.host_id,
                     request_id = ?push.request_id,
@@ -750,6 +766,113 @@ mod tests {
             .expect("encode pkcs8 pem")
             .to_string();
         (sk, pem)
+    }
+
+    #[test]
+    fn push_window_expires_only_accepted_entries_and_releases_idle_hosts() {
+        let mut window = PushWindow::default();
+        let start = Instant::now();
+        let later = start + Duration::from_secs(1);
+        assert!(window.admit("busy", start));
+        for n in 0..2048 {
+            assert!(window.admit(&format!("idle-{n}"), start));
+        }
+        for _ in 1..APNS_RATE_LIMIT_MAX_PUSHES {
+            assert!(window.admit("busy", later));
+        }
+        let expiry = start + APNS_RATE_LIMIT_WINDOW;
+        assert!(!window.admit("busy", expiry - Duration::from_nanos(1)));
+        assert!(window.admit("busy", expiry));
+        assert!(!window.admit("busy", expiry));
+        assert_eq!(window.counts.len(), 1);
+        assert_eq!(window.accepted.len(), APNS_RATE_LIMIT_MAX_PUSHES);
+        assert!(window.admit("other", later + APNS_RATE_LIMIT_WINDOW));
+        assert_eq!(window.counts["busy"], 1);
+        assert_eq!(window.counts["other"], 1);
+    }
+
+    async fn send_test_push(endpoint: String, device: &str) -> Vec<ServerFrame> {
+        let (_, pem) = test_p8_pem();
+        let provider = LiveApnsProvider::from_pem(
+            &pem,
+            "KEY1234567".into(),
+            "TEAM987654".into(),
+            "com.pigcode.mobile".into(),
+            vec![ApnsEnvironment::Sandbox],
+            Some(endpoint),
+        )
+        .unwrap();
+        provider
+            .handle_push(
+                &"a".repeat(64),
+                ApnsPushRequest {
+                    request_id: Some("local-1".into()),
+                    target: Some(serde_json::json!({"deviceToken":device,"environment":"sandbox"})),
+                    notification: Some(
+                        serde_json::json!({"event":"run_completed","title":"test","body":"test"}),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn redirect_is_rejected_instead_of_forwarding_the_notification() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .route(
+                "/3/device/{token}",
+                axum::routing::post(|| async {
+                    axum::response::Redirect::temporary("/unexpected")
+                }),
+            )
+            .route(
+                "/unexpected",
+                axum::routing::post(|| async { axum::http::StatusCode::OK }),
+            );
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    drop(rx.await);
+                })
+                .await
+                .unwrap();
+        });
+        let result = send_test_push(endpoint, &"cd".repeat(32)).await;
+        tx.send(()).unwrap();
+        server.await.unwrap();
+        assert!(matches!(result.as_slice(),[ServerFrame::PushResult{
+            status:ApnsPushStatus::Rejected, message:Some(m),..
+        }] if m.contains("307")));
+    }
+
+    #[tokio::test]
+    async fn transport_failure_never_echoes_the_device_url_in_the_receipt() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            // Close the loopback connection before sending any HTTP response.
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream);
+        });
+        let device = "ab".repeat(32);
+        let result = send_test_push(endpoint, &device).await;
+        server.await.unwrap();
+        let [
+            ServerFrame::PushResult {
+                status: ApnsPushStatus::Rejected,
+                message: Some(message),
+                ..
+            },
+        ] = result.as_slice()
+        else {
+            panic!("expected a single retryable delivery failure");
+        };
+        assert!(message.contains("transport"));
+        assert!(!message.contains(&device) && !message.contains("/3/device/"));
     }
 
     #[tokio::test]
