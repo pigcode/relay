@@ -860,7 +860,10 @@ mod tests {
         });
         let device = "ab".repeat(32);
         let result = send_test_push(endpoint, &device).await;
-        server.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("test request did not reach the loopback listener")
+            .unwrap();
         let [
             ServerFrame::PushResult {
                 status: ApnsPushStatus::Rejected,

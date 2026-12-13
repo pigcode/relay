@@ -261,8 +261,7 @@ async fn handle_host_connection(
         let timeout_deadline = last_activity + heartbeat_timeout;
         tokio::select! {
             biased;
-            _ = wait_cancel(&mut cancel_rx) => break,
-            _ = wait_shutdown(&mut shutdown_rx) => break,
+            _ = wait_for_disconnect(&mut cancel_rx, &mut shutdown_rx, &host_tx) => break,
             _ = tokio::time::sleep_until(timeout_deadline) => {
                 let _ = cancel_tx.send_replace(Some((CLOSE_GOING_AWAY, "heartbeat timeout")));
                 break;
@@ -480,8 +479,7 @@ async fn handle_peer_connection(mut socket: WebSocket, state: Arc<RelayState>, h
         let timeout_deadline = last_activity + heartbeat_timeout;
         tokio::select! {
             biased;
-            _ = wait_cancel(&mut cancel_rx) => break,
-            _ = wait_shutdown(&mut shutdown_rx) => break,
+            _ = wait_for_disconnect(&mut cancel_rx, &mut shutdown_rx, &peer_tx) => break,
             _ = tokio::time::sleep_until(timeout_deadline) => {
                 let _ = cancel_tx.send_replace(Some((CLOSE_GOING_AWAY, "heartbeat timeout")));
                 break;
@@ -512,8 +510,7 @@ async fn handle_peer_connection(mut socket: WebSocket, state: Arc<RelayState>, h
                         };
                         let forwarded = tokio::select! {
                             biased;
-                            _ = wait_cancel(&mut cancel_rx) => false,
-                            _ = wait_shutdown(&mut shutdown_rx) => false,
+                            _ = wait_for_disconnect(&mut cancel_rx, &mut shutdown_rx, &peer_tx) => false,
                             res = tokio::time::timeout(
                                 heartbeat_timeout,
                                 attached.host_tx.send(OutboundMessage::Binary(framed)),
@@ -599,8 +596,7 @@ async fn handle_watch_connection(mut socket: WebSocket, state: Arc<RelayState>, 
         let timeout_deadline = last_activity + heartbeat_timeout;
         tokio::select! {
             biased;
-            _ = wait_cancel(&mut cancel_rx) => break,
-            _ = wait_shutdown(&mut shutdown_rx) => break,
+            _ = wait_for_disconnect(&mut cancel_rx, &mut shutdown_rx, &watcher_tx) => break,
             _ = tokio::time::sleep_until(timeout_deadline) => {
                 let _ = cancel_tx.send_replace(Some((CLOSE_GOING_AWAY, "heartbeat timeout")));
                 break;
@@ -777,6 +773,21 @@ async fn send_close(socket: &mut WebSocket, code: u16, reason: &'static str) {
     }
 }
 
+/// A failed write can end the writer while the read half remains open.
+/// Release registrations and blocked forwarding immediately in that case.
+async fn wait_for_disconnect(
+    cancel: &mut watch::Receiver<CloseSignal>,
+    shutdown: &mut watch::Receiver<bool>,
+    outbound: &mpsc::Sender<OutboundMessage>,
+) {
+    tokio::select! {
+        biased;
+        _ = wait_cancel(cancel) => {}
+        _ = wait_shutdown(shutdown) => {}
+        _ = outbound.closed() => {}
+    }
+}
+
 async fn wait_cancel(rx: &mut watch::Receiver<CloseSignal>) -> (u16, &'static str) {
     if let Some(reason) = *rx.borrow() {
         return reason;
@@ -805,6 +816,23 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn writer_failure_wakes_an_idle_reader_without_waiting_for_heartbeat() {
+        let (tx, rx) = mpsc::channel(1);
+        let (_cancel, mut cancel_rx) = watch::channel(None);
+        let (_shutdown, mut shutdown_rx) = watch::channel(false);
+        let broken = futures_util::sink::unfold((), |(), _: Message| async {
+            Err::<(), _>("connection lost")
+        });
+        let writer = run_writer_task(Box::pin(broken), rx, cancel_rx.clone(), shutdown_rx.clone());
+        let disconnected = wait_for_disconnect(&mut cancel_rx, &mut shutdown_rx, &tx);
+        tokio::pin!(disconnected);
+        assert!(futures_util::poll!(&mut disconnected).is_pending());
+        tx.try_send(OutboundMessage::Ping(Bytes::new())).unwrap();
+        writer.await;
+        assert!(futures_util::poll!(&mut disconnected).is_ready());
+    }
 
     #[tokio::test]
     async fn normal_close_finishes_the_in_flight_frame_before_draining_the_queue() {
