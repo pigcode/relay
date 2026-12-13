@@ -32,6 +32,7 @@ const CLOSE_PROTOCOL_ERROR: u16 = 1002;
 const CLOSE_POLICY_VIOLATION: u16 = 1008;
 const CLOSE_MESSAGE_TOO_BIG: u16 = 1009;
 const MAX_CONCURRENT_PUSHES_PER_HOST: usize = 16;
+const PEER_CLOSE_QUEUE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Builds the Axum HTTP + WebSocket router for `pigcode-relay`.
 pub fn build_router(state: Arc<RelayState>) -> Router {
@@ -300,10 +301,7 @@ async fn handle_host_connection(
                                             CLOSE_POLICY_VIOLATION,
                                             "slow consumer",
                                         )));
-                                        let close_json = encode_frame(&ServerFrame::Close { session });
-                                        if !send_host_control(&notify_tx, close_json, heartbeat_timeout).await {
-                                            break;
-                                        }
+                                        notify_peer_closed(&state, &registration.host_id, notify_tx, session);
                                     }
                                 }
                             }
@@ -548,10 +546,7 @@ async fn handle_peer_connection(mut socket: WebSocket, state: Arc<RelayState>, h
         attached.peer_conn_id,
         true,
     ) {
-        let close_json = encode_frame(&ServerFrame::Close {
-            session: attached.session,
-        });
-        let _delivered = send_host_control(&host_tx, close_json, Duration::from_secs(2)).await;
+        notify_peer_closed(&state, &attached.host_id, host_tx, attached.session);
     }
 
     if cancel_rx.borrow().is_none() {
@@ -738,6 +733,51 @@ async fn best_effort_sink_close(
     }
 }
 
+/// A dropped relay.close strands the peer's session and PTYs at the host.
+/// Preserve writer ordering, without stalling the host reader on a slow peer.
+fn notify_peer_closed(
+    state: &RelayState,
+    host_id: &str,
+    writer: mpsc::Sender<OutboundMessage>,
+    session: u32,
+) {
+    let close = OutboundMessage::Text(encode_frame(&ServerFrame::Close { session }));
+    let Err(TrySendError::Full(close)) = writer.try_send(close) else {
+        // A closed writer already wakes the host reader via wait_for_disconnect.
+        return;
+    };
+    let Some(cancel) = state.host_cancel_for_writer(host_id, &writer) else {
+        return;
+    };
+    drop(tokio::spawn(deliver_pending_close(
+        writer,
+        close,
+        cancel,
+        PEER_CLOSE_QUEUE_TIMEOUT,
+    )));
+}
+
+async fn deliver_pending_close(
+    writer: mpsc::Sender<OutboundMessage>,
+    close: OutboundMessage,
+    cancel: watch::Sender<CloseSignal>,
+    timeout: Duration,
+) {
+    if let Err(mpsc::error::SendTimeoutError::Timeout(_)) =
+        writer.send_timeout(close, timeout).await
+    {
+        // A fresh host connection tears down all stale session state. Never
+        // override a prior close reason or look up a replacement by host ID.
+        cancel.send_if_modified(|reason| {
+            if reason.is_some() {
+                return false;
+            }
+            *reason = Some((CLOSE_GOING_AWAY, "host outbound congested"));
+            true
+        });
+    }
+}
+
 async fn send_host_control(
     host_tx: &mpsc::Sender<OutboundMessage>,
     json: String,
@@ -816,6 +856,62 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn congested_peer_close_is_queued_in_order_without_stalling_the_reader() {
+        let state = RelayState::new(crate::config::RelayConfig::for_testing(Some("tok"))).unwrap();
+        let (writer, mut rx) = mpsc::channel(1);
+        let (cancel, reason) = watch::channel(None);
+        state.register_host("host".into(), writer.clone(), cancel);
+        writer
+            .try_send(OutboundMessage::Ping(Bytes::new()))
+            .unwrap();
+        notify_peer_closed(&state, "host", writer, 42);
+        assert!(matches!(rx.try_recv(), Ok(OutboundMessage::Ping(_))));
+        let Some(OutboundMessage::Text(json)) =
+            tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("missing relay.close")
+        };
+        assert_eq!(json, encode_frame(&ServerFrame::Close { session: 42 }));
+        assert!(reason.borrow().is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn undeliverable_close_cancels_only_the_original_host_writer() {
+        let state = RelayState::new(crate::config::RelayConfig::for_testing(Some("tok"))).unwrap();
+        let (writer, _rx) = mpsc::channel(1);
+        let (cancel, reason) = watch::channel(None);
+        state.register_host("host".into(), writer.clone(), cancel);
+        writer
+            .try_send(OutboundMessage::Ping(Bytes::new()))
+            .unwrap();
+        let sender = state.host_cancel_for_writer("host", &writer).unwrap();
+        let close = OutboundMessage::Text(encode_frame(&ServerFrame::Close { session: 1 }));
+        deliver_pending_close(
+            writer.clone(),
+            close.clone(),
+            sender.clone(),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(
+            *reason.borrow(),
+            Some((CLOSE_GOING_AWAY, "host outbound congested"))
+        );
+
+        let (new_writer, _new_rx) = mpsc::channel(1);
+        let (new_cancel, new_reason) = watch::channel(None);
+        state.register_host("host".into(), new_writer, new_cancel);
+        let superseded = *reason.borrow();
+        assert!(state.host_cancel_for_writer("host", &writer).is_none());
+        deliver_pending_close(writer, close, sender, Duration::ZERO).await;
+        assert!(new_reason.borrow().is_none());
+        assert_eq!(*reason.borrow(), superseded);
+    }
 
     #[tokio::test]
     async fn writer_failure_wakes_an_idle_reader_without_waiting_for_heartbeat() {

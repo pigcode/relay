@@ -247,6 +247,18 @@ impl RelayState {
         }
     }
 
+    /// Capture the exact writer's cancellation handle before waiting on a full
+    /// queue. A reconnect reuses the host ID and can even reuse session numbers.
+    pub(crate) fn host_cancel_for_writer(
+        &self,
+        host_id: &str,
+        writer: &mpsc::Sender<OutboundMessage>,
+    ) -> Option<watch::Sender<CloseSignal>> {
+        let rooms = self.lock_rooms();
+        let host = rooms.get(host_id)?.host.as_ref()?;
+        host.tx.same_channel(writer).then(|| host.cancel_tx.clone())
+    }
+
     /// Records an explicit host departure state (`sleeping`, `exited`, `restarting`),
     /// disconnects all currently attached peers, and notifies watchers.
     ///
